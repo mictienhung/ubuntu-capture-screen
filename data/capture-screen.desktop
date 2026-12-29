@@ -1,0 +1,25 @@
+[Desktop Entry]
+Type=Application
+Name=Capture Screen
+Comment=Take a screenshot and annotate it
+Exec=capture-screen %f
+Icon=capture-screen
+Terminal=false
+Categories=Graphics;GTK;
+Keywords=screenshot;capture;annotate;shutter;
+MimeType=image/png;image/jpeg;
+StartupWMClass=local.CaptureScreen
+SingleMainWindow=true
+Actions=select;window;full;
+
+[Desktop Action select]
+Name=Capture area
+Exec=capture-screen --select
+
+[Desktop Action full]
+Name=Capture full screen
+Exec=capture-screen --full
+
+[Desktop Action window]
+Name=Capture window
+Exec=capture-screen --window
