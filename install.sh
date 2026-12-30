@@ -9,6 +9,8 @@ data="${XDG_DATA_HOME:-$HOME/.local/share}"
 cargo build --release
 install -Dm755 target/release/capture-screen "$bin"
 install -Dm644 data/capture-screen.svg "$data/icons/hicolor/scalable/apps/capture-screen.svg"
+# The desktop only looks for changed icons when this folder has a new date.
+touch "$data/icons/hicolor"
 # The desktop may not know ~/.local/bin, so the menu entry gets the full path.
 mkdir -p "$data/applications"
 sed "s|^Exec=capture-screen|Exec=\"$bin\"|" data/capture-screen.desktop \

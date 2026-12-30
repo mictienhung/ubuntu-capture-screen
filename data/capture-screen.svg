@@ -1,18 +1,26 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#4f8df7"/>
-      <stop offset="1" stop-color="#3a3fc4"/>
+      <stop offset="0" stop-color="#3b9cff"/>
+      <stop offset="1" stop-color="#2450d8"/>
+    </linearGradient>
+    <linearGradient id="lens" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#16266e"/>
+      <stop offset="1" stop-color="#2f6bea"/>
     </linearGradient>
   </defs>
-  <rect x="8" y="10" width="112" height="112" rx="26" fill="#262a86"/>
+  <rect x="8" y="10" width="112" height="112" rx="26" fill="#17318f"/>
   <rect x="8" y="6" width="112" height="112" rx="26" fill="url(#bg)"/>
-  <g fill="none" stroke="#ffffff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M28 46V34a8 8 0 0 1 8-8h12"/>
-    <path d="M80 26h12a8 8 0 0 1 8 8v12"/>
-    <path d="M100 78v12a8 8 0 0 1-8 8H80"/>
-    <path d="M48 98H36a8 8 0 0 1-8-8V78"/>
+  <!-- The frame of the selected area -->
+  <g fill="none" stroke="#ffd43b" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M22 38V28a8 8 0 0 1 8-8h10"/>
+    <path d="M88 20h10a8 8 0 0 1 8 8v10"/>
+    <path d="M106 86v10a8 8 0 0 1-8 8H88"/>
+    <path d="M40 104H30a8 8 0 0 1-8-8V86"/>
   </g>
-  <path d="M44 82L70 56" fill="none" stroke="#ffd43b" stroke-width="10" stroke-linecap="round"/>
-  <path d="M86 40L78 70L56 48Z" fill="#ffd43b" stroke="#ffd43b" stroke-width="4" stroke-linejoin="round"/>
+  <!-- The camera -->
+  <path d="M42 42H48L52 35a5 5 0 0 1 4-2H72a5 5 0 0 1 4 2L80 42H86a9 9 0 0 1 9 9V80a9 9 0 0 1-9 9H42a9 9 0 0 1-9-9V51a9 9 0 0 1 9-9Z" fill="#ffffff"/>
+  <circle cx="64" cy="65" r="17" fill="url(#lens)"/>
+  <circle cx="58" cy="59" r="4.5" fill="#ffffff" fill-opacity="0.9"/>
+  <circle cx="86" cy="51" r="3" fill="#ffd43b"/>
 </svg>
