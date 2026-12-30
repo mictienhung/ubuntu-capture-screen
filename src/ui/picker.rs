@@ -1,8 +1,8 @@
 //! Full screen area picker: shows the frozen screenshot, lets the user drag an
 //! area and adjust it, and only captures after a confirmation.
 
+use super::frame::{self, Action};
 use crate::shapes::{Point, Rect};
-use gtk4::cairo::{self, Context};
 use gtk4::gdk::{self, Key};
 use gtk4::gdk_pixbuf::Pixbuf;
 use gtk4::glib::{self, Propagation};
@@ -10,10 +10,6 @@ use gtk4::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-/// Smaller areas, in widget pixels, are accidental clicks.
-const MIN_SIZE: f64 = 4.0;
-/// How close to an edge the pointer grabs it.
-const GRAB: f64 = 8.0;
 /// Space between the area and its buttons.
 const GAP: f64 = 10.0;
 
@@ -21,16 +17,6 @@ type Done = Box<dyn FnOnce(Option<Pixbuf>)>;
 
 /// The selected area in widget coordinates, and the screen it is on.
 type Selection = Option<(usize, Rect)>;
-
-#[derive(Clone, Copy)]
-enum Action {
-    New { start: Point },
-    Move { original: Rect },
-    Resize { original: Rect, edges: Edges },
-}
-
-/// Which edges move: -1 is left or top, 1 is right or bottom, 0 is neither.
-type Edges = (i8, i8);
 
 /// The overlay on one monitor.
 struct Screen {
@@ -106,14 +92,7 @@ impl Picker {
     }
 
     fn press(&self, index: usize, at: Point) {
-        let action = match self.selection_on(index) {
-            Some(original) => match edges_at(original, at) {
-                Some(edges) => Action::Resize { original, edges },
-                None if original.contains(at) => Action::Move { original },
-                None => Action::New { start: at },
-            },
-            None => Action::New { start: at },
-        };
+        let action = Action::new(self.selection_on(index), at);
         self.drag.set(Some((action, self.selection.get())));
         self.refresh();
     }
@@ -122,17 +101,10 @@ impl Picker {
         let Some((action, _)) = self.drag.get() else {
             return;
         };
-        let Some(bounds) = self.screens.borrow().get(index).map(Screen::size) else {
+        let Some((w, h)) = self.screens.borrow().get(index).map(Screen::size) else {
             return;
         };
-        let area = match action {
-            Action::New { start } => {
-                let to = Point::new(start.x + dx, start.y + dy);
-                Rect::from_points(start, to).intersect(Rect::new(0.0, 0.0, bounds.0, bounds.1))
-            }
-            Action::Move { original } => move_within(original, dx, dy, bounds),
-            Action::Resize { original, edges } => resize(original, edges, dx, dy, bounds),
-        };
+        let area = action.apply(dx, dy, Rect::new(0.0, 0.0, w, h));
         self.selection.set(Some((index, area)));
         self.refresh();
     }
@@ -141,8 +113,8 @@ impl Picker {
         let Some((_, before)) = self.drag.take() else {
             return;
         };
-        let usable = |(_, r): &(usize, Rect)| r.w >= MIN_SIZE && r.h >= MIN_SIZE;
-        if !self.selection.get().is_some_and(|s| usable(&s)) {
+        let usable = |(_, r)| frame::is_usable(r);
+        if !self.selection.get().is_some_and(usable) {
             self.selection.set(before);
         }
         self.refresh();
@@ -156,20 +128,6 @@ impl Picker {
                 Some(r) if self.drag.get().is_none() => screen.place_buttons(r),
                 _ => screen.buttons.set_visible(false),
             }
-        }
-    }
-
-    fn cursor(&self, index: usize, at: Point) -> &'static str {
-        let Some(r) = self.selection_on(index) else {
-            return "crosshair";
-        };
-        match edges_at(r, at) {
-            Some((-1, -1) | (1, 1)) => "nwse-resize",
-            Some((-1, 1) | (1, -1)) => "nesw-resize",
-            Some((0, _)) => "ns-resize",
-            Some(_) => "ew-resize",
-            None if r.contains(at) => "move",
-            None => "crosshair",
         }
     }
 }
@@ -226,7 +184,15 @@ fn overlay(app: &gtk4::Application, picker: &Rc<Picker>, index: usize, shot: Pix
             let pixels = this.screens.borrow().get(index)?.to_pixels(r);
             Some((r, pixels))
         });
-        if let Err(e) = draw_shade(cr, (w as f64, h as f64), selection) {
+        let size = (w as f64, h as f64);
+        let drawn = match selection {
+            Some((r, pixels)) => frame::draw(cr, size, r, (pixels.w, pixels.h)),
+            None => frame::draw_shade(cr, size, None).and_then(|()| {
+                let hint = "Drag to select an area   ·   Enter: capture   ·   Esc: cancel";
+                frame::draw_label(cr, hint, size.0 / 2.0, 60.0, 18.0)
+            }),
+        };
+        if let Err(e) = drawn {
             eprintln!("capture-screen: draw failed: {e}");
         }
     });
@@ -241,10 +207,13 @@ fn overlay(app: &gtk4::Application, picker: &Rc<Picker>, index: usize, shot: Pix
     shade.add_controller(drag);
 
     let hover = gtk4::EventControllerMotion::new();
-    let (this, target) = (picker.clone(), shade.clone());
-    hover.connect_motion(move |_, x, y| {
-        if this.drag.get().is_none() {
-            target.set_cursor_from_name(Some(this.cursor(index, Point::new(x, y))));
+    let this = picker.clone();
+    // Reach the shade through its controller: a clone held in here would keep
+    // the shade alive after the picker closes.
+    hover.connect_motion(move |hover, x, y| {
+        if let (None, Some(shade)) = (this.drag.get(), hover.widget()) {
+            let cursor = frame::cursor(this.selection_on(index), Point::new(x, y));
+            shade.set_cursor_from_name(Some(cursor));
         }
     });
     shade.add_controller(hover);
@@ -313,94 +282,6 @@ fn action_buttons(picker: &Rc<Picker>) -> gtk4::Box {
     buttons
 }
 
-/// Darken everything outside the selection and show its size in image pixels.
-fn draw_shade(
-    cr: &Context,
-    (w, h): (f64, f64),
-    selection: Option<(Rect, Rect)>,
-) -> Result<(), cairo::Error> {
-    cr.set_fill_rule(cairo::FillRule::EvenOdd);
-    cr.rectangle(0.0, 0.0, w, h);
-    if let Some((r, _)) = selection {
-        cr.rectangle(r.x, r.y, r.w, r.h);
-    }
-    cr.set_source_rgba(0.0, 0.0, 0.0, 0.45);
-    cr.fill()?;
-    let Some((r, pixels)) = selection else {
-        let hint = "Drag to select an area   ·   Enter: capture   ·   Esc: cancel";
-        return draw_label(cr, hint, w / 2.0, 60.0, 18.0);
-    };
-    cr.rectangle(r.x + 0.5, r.y + 0.5, r.w, r.h);
-    cr.set_source_rgb(1.0, 1.0, 1.0);
-    cr.set_line_width(1.0);
-    cr.stroke()?;
-    for (hx, hy) in HANDLES {
-        let x = r.x + r.w * (hx as f64 + 1.0) / 2.0;
-        let y = r.y + r.h * (hy as f64 + 1.0) / 2.0;
-        cr.rectangle(x - 4.0, y - 4.0, 8.0, 8.0);
-        cr.set_source_rgb(1.0, 1.0, 1.0);
-        cr.fill_preserve()?;
-        cr.set_source_rgb(0.2, 0.52, 0.89);
-        cr.stroke()?;
-    }
-    // Above the area, or inside it at the top edge of the screen.
-    let y = if r.y > 36.0 { r.y - 20.0 } else { r.y + 22.0 };
-    let x = (r.x + r.w / 2.0).clamp(60.0, (w - 60.0).max(60.0));
-    draw_label(cr, &format!("{} × {}", pixels.w, pixels.h), x, y, 13.0)
-}
-
-const HANDLES: [Edges; 8] = [
-    (-1, -1),
-    (0, -1),
-    (1, -1),
-    (1, 0),
-    (1, 1),
-    (0, 1),
-    (-1, 1),
-    (-1, 0),
-];
-
-/// The edges of `r` that the pointer can grab at `p`.
-fn edges_at(r: Rect, p: Point) -> Option<Edges> {
-    if !r.expand(GRAB).contains(p) {
-        return None;
-    }
-    // Of two edges in reach, the nearer one wins.
-    let side = |low: f64, high: f64| match (low.abs(), high.abs()) {
-        (l, h) if l <= GRAB && l <= h => -1,
-        (_, h) if h <= GRAB => 1,
-        _ => 0,
-    };
-    let edges = (
-        side(p.x - r.x, p.x - r.x - r.w),
-        side(p.y - r.y, p.y - r.y - r.h),
-    );
-    (edges != (0, 0)).then_some(edges)
-}
-
-/// Move the given edges; pulling one past its opposite flips the area.
-fn resize(r: Rect, (hx, hy): Edges, dx: f64, dy: f64, bounds: (f64, f64)) -> Rect {
-    let mut a = Point::new(r.x, r.y);
-    let mut b = Point::new(r.x + r.w, r.y + r.h);
-    match hx {
-        -1 => a.x += dx,
-        1 => b.x += dx,
-        _ => {}
-    }
-    match hy {
-        -1 => a.y += dy,
-        1 => b.y += dy,
-        _ => {}
-    }
-    Rect::from_points(a, b).intersect(Rect::new(0.0, 0.0, bounds.0, bounds.1))
-}
-
-fn move_within(r: Rect, dx: f64, dy: f64, (w, h): (f64, f64)) -> Rect {
-    let x = (r.x + dx).clamp(0.0, (w - r.w).max(0.0));
-    let y = (r.y + dy).clamp(0.0, (h - r.h).max(0.0));
-    Rect::new(x, y, r.w, r.h)
-}
-
 fn button_position(r: Rect, (bw, bh): (f64, f64), (w, h): (f64, f64)) -> (f64, f64) {
     let x = (r.x + r.w - bw).clamp(0.0, (w - bw).max(0.0));
     let below = r.y + r.h + GAP;
@@ -410,25 +291,6 @@ fn button_position(r: Rect, (bw, bh): (f64, f64), (w, h): (f64, f64)) -> (f64, f
         (r.y + r.h - bh - GAP).max(0.0)
     };
     (x, y)
-}
-
-/// White text on a dark plate, centered on (x, y).
-fn draw_label(cr: &Context, text: &str, x: f64, y: f64, size: f64) -> Result<(), cairo::Error> {
-    let layout = pangocairo::functions::create_layout(cr);
-    let mut font = gtk4::pango::FontDescription::from_string("Sans");
-    font.set_absolute_size(size * gtk4::pango::SCALE as f64);
-    layout.set_font_description(Some(&font));
-    layout.set_text(text);
-    let (w, h) = layout.pixel_size();
-    let (left, top) = (x - w as f64 / 2.0, y - h as f64 / 2.0);
-    let plate = Rect::new(left, top, w as f64, h as f64).expand(size * 0.35);
-    cr.rectangle(plate.x, plate.y, plate.w, plate.h);
-    cr.set_source_rgba(0.0, 0.0, 0.0, 0.7);
-    cr.fill()?;
-    cr.move_to(left, top);
-    cr.set_source_rgb(1.0, 1.0, 1.0);
-    pangocairo::functions::show_layout(cr, &layout);
-    Ok(())
 }
 
 fn to_rect(r: gdk::Rectangle) -> Rect {
@@ -500,30 +362,6 @@ mod tests {
         ];
         let second = image_part(two[1], &two, (3200.0, 1080.0));
         assert_eq!(second, two[1]);
-    }
-
-    #[test]
-    fn edges_are_grabbed_near_the_border_only() {
-        let r = Rect::new(100.0, 100.0, 200.0, 100.0);
-        assert_eq!(edges_at(r, Point::new(97.0, 104.0)), Some((-1, -1)));
-        assert_eq!(edges_at(r, Point::new(302.0, 150.0)), Some((1, 0)));
-        assert_eq!(edges_at(r, Point::new(200.0, 199.0)), Some((0, 1)));
-        assert_eq!(edges_at(r, Point::new(200.0, 150.0)), None);
-        assert_eq!(edges_at(r, Point::new(80.0, 150.0)), None);
-    }
-
-    #[test]
-    fn adjusting_stays_on_the_screen() {
-        let screen = (400.0, 300.0);
-        let r = Rect::new(100.0, 100.0, 200.0, 100.0);
-        let grown = resize(r, (1, 1), 500.0, 20.0, screen);
-        assert_eq!(grown, Rect::new(100.0, 100.0, 300.0, 120.0));
-        let one_edge = resize(r, (-1, 0), 50.0, 70.0, screen);
-        assert_eq!(one_edge, Rect::new(150.0, 100.0, 150.0, 100.0));
-        let flipped = resize(r, (-1, 0), 250.0, 0.0, screen);
-        assert_eq!(flipped, Rect::new(300.0, 100.0, 50.0, 100.0));
-        let moved = move_within(r, -500.0, 500.0, screen);
-        assert_eq!(moved, Rect::new(0.0, 200.0, 200.0, 100.0));
     }
 
     #[test]

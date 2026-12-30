@@ -61,6 +61,13 @@ impl Rect {
         Rect::new(x, y, w.max(0.0), h.max(0.0))
     }
 
+    /// The closest rectangle whose edges are on whole pixels.
+    pub fn round(self) -> Rect {
+        let (x, y) = (self.x.round(), self.y.round());
+        let (right, bottom) = ((self.x + self.w).round(), (self.y + self.h).round());
+        Rect::new(x, y, right - x, bottom - y)
+    }
+
     /// Clockwise from the top left.
     fn corners(self) -> [Point; 4] {
         [

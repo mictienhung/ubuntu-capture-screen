@@ -101,14 +101,12 @@ impl Document {
     /// Crop to `area`, clamped to the current crop and to whole pixels.
     /// Returns false when nothing usable is left.
     pub fn crop(&mut self, area: Rect) -> bool {
-        let area = area.intersect(self.state.crop);
-        let (x, y) = (area.x.round(), area.y.round());
-        let (w, h) = ((area.x + area.w).round() - x, (area.y + area.h).round() - y);
-        if w < 2.0 || h < 2.0 {
+        let area = area.intersect(self.state.crop).round();
+        if area.w < 2.0 || area.h < 2.0 {
             return false;
         }
         self.begin();
-        self.state.crop = Rect::new(x, y, w, h);
+        self.state.crop = area;
         self.commit();
         true
     }

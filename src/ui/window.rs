@@ -1,85 +1,48 @@
-//! Main window: header bar, tool bar, shortcuts, and the capture and save flows.
+//! Main window: shows screenshots, takes new ones and copies them. Drawing is
+//! up to the editor, which has a window of its own.
 
-use super::canvas::{Canvas, Image, Tool, new_image};
+use super::canvas::{Canvas, Tool, new_image};
+use super::editor::{Editor, Job};
 use super::history::{History, modified};
-use super::picker;
+use super::status_bar::{StatusBar, zoom_key};
+use super::toast::Toast;
+use super::{
+    LOCAL_ONLY, ask_save_path, file_name, hide, icon_button, picker, shortcut, show_menu,
+    text_button,
+};
 use crate::capture::{self, Failure, Mode};
 use crate::export::{self, ImageFormat};
-use crate::render::draw_arrow;
 use crate::settings::Settings;
-use crate::shapes::{Color, Kind, Point, Style};
-use gtk4::cairo::{self, Context};
 use gtk4::gdk::{self, Key, ModifierType};
 use gtk4::gdk_pixbuf::Pixbuf;
+use gtk4::gio;
 use gtk4::glib::{self, Propagation};
 use gtk4::prelude::*;
-use gtk4::{gio, pango};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
-/// Tool, shortcut letter and tooltip, in tool bar order.
-const TOOLS: [(Tool, char, &str); 11] = [
-    (Tool::Select, 'v', "Select, move, resize"),
-    (
-        Tool::Shape(Kind::Rect),
-        'r',
-        "Rectangle (hold Shift: square)",
-    ),
-    (
-        Tool::Shape(Kind::Ellipse),
-        'e',
-        "Ellipse (hold Shift: circle)",
-    ),
-    (Tool::Shape(Kind::Line), 'l', "Line (hold Shift: 45° steps)"),
-    (
-        Tool::Shape(Kind::Arrow),
-        'a',
-        "Arrow (hold Shift: 45° steps)",
-    ),
-    (Tool::Pen, 'p', "Freehand pen"),
-    (Tool::Shape(Kind::Highlight), 'h', "Highlighter"),
-    (Tool::Text, 't', "Text"),
-    (Tool::Number, 'n', "Numbered step"),
-    (Tool::Shape(Kind::Pixelate), 'b', "Pixelate"),
-    (Tool::Crop, 'c', "Crop"),
-];
-
-const DEFAULT_STYLE: Style = Style {
-    color: Color {
-        r: 0.9,
-        g: 0.1,
-        b: 0.14,
-        a: 1.0,
-    },
-    width: 4.0,
-    font_size: 24.0,
-    filled: false,
-};
-
 /// Time for the compositor to take our window off the screen.
 const HIDE_DELAY: Duration = Duration::from_millis(350);
-/// How many images keep their undo history while others are shown.
-const MAX_SESSIONS: usize = 8;
-
 pub struct Window {
     pub win: gtk4::ApplicationWindow,
+    /// Shows the image. Nothing is ever drawn on it here.
     canvas: Rc<Canvas>,
     pages: gtk4::Stack,
-    status: gtk4::Label,
-    info: gtk4::Label,
+    toast: Rc<Toast>,
+    status: StatusBar,
+    editor: Rc<Editor>,
     delay: gtk4::SpinButton,
-    color: gtk4::ColorDialogButton,
-    tools: RefCell<Vec<(char, gtk4::ToggleButton)>>,
     force_close: Cell<bool>,
     settings: RefCell<Settings>,
-    /// The file that edits are saved over. None for images opened by the user.
-    file: RefCell<Option<PathBuf>>,
+    /// Where the image comes from, if there is a file.
+    source: RefCell<Option<PathBuf>>,
+    /// The file that edits are saved over, with its time when it was read.
+    /// None for images opened by the user.
+    file: RefCell<Option<(PathBuf, Option<SystemTime>)>>,
     capturing: Cell<bool>,
     history: Rc<History>,
-    /// Images shown earlier, still editable, with the state of their file.
-    sessions: RefCell<Vec<(PathBuf, Option<SystemTime>, Image)>>,
     /// Whether the window was open before the current capture.
     was_visible: Cell<bool>,
 }
@@ -93,26 +56,21 @@ impl Window {
             .default_width(1100)
             .default_height(720)
             .build();
-        let label = || {
-            gtk4::Label::builder()
-                .ellipsize(pango::EllipsizeMode::End)
-                .build()
-        };
+        let canvas = Canvas::new(Tool::Select);
         let this = Rc::new(Self {
             win,
-            canvas: Canvas::new(DEFAULT_STYLE),
+            status: StatusBar::new(&canvas),
+            canvas,
             pages: gtk4::Stack::new(),
-            status: label(),
-            info: label(),
+            toast: Toast::new(),
+            editor: Editor::new(app),
             delay: gtk4::SpinButton::with_range(0.0, 60.0, 1.0),
-            color: gtk4::ColorDialogButton::new(Some(gtk4::ColorDialog::new())),
-            tools: RefCell::default(),
             force_close: Cell::new(false),
             settings: RefCell::new(Settings::load(&Settings::path())),
+            source: RefCell::default(),
             file: RefCell::default(),
             capturing: Cell::new(false),
             history: History::new(),
-            sessions: RefCell::default(),
             was_visible: Cell::new(false),
         });
         this.build();
@@ -121,135 +79,75 @@ impl Window {
 
     fn build(self: &Rc<Self>) {
         let header = gtk4::HeaderBar::new();
-        let button = |label: &str, tip: &str, f: fn(&Rc<Self>)| {
-            let b = gtk4::Button::builder()
-                .label(label)
-                .tooltip_text(tip)
-                .build();
-            self.on_click(&b, f);
-            b
-        };
-        let icon = |name: &str, tip: &str, f: fn(&Rc<Self>)| {
-            let b = gtk4::Button::builder()
-                .icon_name(name)
-                .tooltip_text(tip)
-                .build();
-            b.set_focus_on_click(false);
-            self.on_click(&b, f);
-            b
-        };
-
-        header.pack_start(&button("Area", "Drag to select an area", |w| {
-            w.recapture(Mode::Area)
-        }));
-        header.pack_start(&button(
-            "Window",
-            "Pick a window with GNOME's own selector",
-            |w| w.recapture(Mode::Window),
-        ));
-        header.pack_start(&button("Full screen", "Capture all monitors", |w| {
-            w.recapture(Mode::Full)
-        }));
+        for (mode, label, tip) in [
+            (Mode::Area, "Area", "Drag to select an area"),
+            (
+                Mode::Window,
+                "Window",
+                "Pick a window with GNOME's own selector",
+            ),
+            (Mode::Full, "Full screen", "Capture all monitors"),
+        ] {
+            let button = text_button(label, tip);
+            let this = self.clone();
+            button.connect_clicked(move |_| this.recapture(mode));
+            header.pack_start(&button);
+        }
         self.delay.set_tooltip_text(Some("Delay in seconds"));
         header.pack_start(&self.delay);
         header.pack_start(&gtk4::Label::new(Some("s")));
 
-        let save = button("Save", "Save over the current file (Ctrl+S)", |w| w.save());
-        save.add_css_class("suggested-action");
-        let copy = icon("edit-copy-symbolic", "Copy image (Ctrl+C)", |w| w.copy());
+        let edit = text_button("Edit", "Draw, write and crop in a new window (E)");
+        edit.add_css_class("suggested-action");
+        self.on_click(&edit, |w| w.edit());
+        let copy = icon_button("edit-copy-symbolic", "Copy image (Ctrl+C)");
+        self.on_click(&copy, |w| w.copy());
+        let open = icon_button("document-open-symbolic", "Open image (Ctrl+O)");
+        self.on_click(&open, |w| w.open());
         header.pack_end(&self.menu_button());
-        header.pack_end(&save);
+        header.pack_end(&edit);
         header.pack_end(&copy);
-        header.pack_end(&icon(
-            "document-open-symbolic",
-            "Open image (Ctrl+O)",
-            |w| w.open(),
-        ));
+        header.pack_end(&open);
         self.win.set_titlebar(Some(&header));
 
-        let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-        for set in [
-            gtk4::Widget::set_margin_top,
-            gtk4::Widget::set_margin_bottom,
-        ] {
-            set(bar.upcast_ref(), 6);
-        }
-        bar.set_margin_start(8);
-        bar.set_margin_end(8);
-        self.add_tools(&bar);
-        bar.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
-        self.add_style_controls(&bar);
-        bar.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
-        let undo = icon("edit-undo-symbolic", "Undo (Ctrl+Z)", |w| w.canvas.undo());
-        let redo = icon("edit-redo-symbolic", "Redo (Ctrl+Shift+Z)", |w| {
-            w.canvas.redo()
-        });
-        bar.append(&undo);
-        bar.append(&redo);
-        let spacer = gtk4::Box::builder().hexpand(true).build();
-        bar.append(&spacer);
-        bar.append(&icon("zoom-out-symbolic", "Zoom out (-)", |w| {
-            w.canvas.zoom_by(0.8)
-        }));
-        bar.append(&icon("zoom-fit-best-symbolic", "Fit to window (0)", |w| {
-            w.canvas.set_zoom(None)
-        }));
-        bar.append(&icon("zoom-in-symbolic", "Zoom in (+)", |w| {
-            w.canvas.zoom_by(1.25)
-        }));
-
-        let editor = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        // Scrolling lets the window get narrower than the tool bar.
-        let bar_scroller = gtk4::ScrolledWindow::builder()
-            .vscrollbar_policy(gtk4::PolicyType::Never)
-            .child(&bar)
-            .build();
-        editor.append(&bar_scroller);
-        editor.append(&self.canvas.root);
         self.pages.add_named(&placeholder(), Some("empty"));
-        self.pages.add_named(&editor, Some("editor"));
+        self.pages.add_named(&self.canvas.root, Some("image"));
         self.pages.set_vexpand(true);
-
-        let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
-        footer.set_margin_start(10);
-        footer.set_margin_end(10);
-        footer.set_margin_top(4);
-        footer.set_margin_bottom(4);
-        self.status.set_hexpand(true);
-        self.status.set_xalign(0.0);
-        footer.append(&self.status);
-        footer.append(&self.info);
-
+        let overlay = gtk4::Overlay::builder().child(&self.pages).build();
+        overlay.add_overlay(&self.toast.root);
         let content = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        content.append(&self.pages);
+        content.append(&overlay);
         content.append(&self.history.root);
-        content.append(&footer);
+        content.append(&self.status.root);
         self.win.set_child(Some(&content));
 
         let update = {
             let this = Rc::downgrade(self);
             move || {
                 let Some(this) = this.upgrade() else { return };
-                let canvas = &this.canvas;
-                undo.set_sensitive(canvas.can_undo());
-                redo.set_sensitive(canvas.can_redo());
-                save.set_sensitive(canvas.has_image());
-                copy.set_sensitive(canvas.has_image());
-                if canvas.has_image() {
-                    let (w, h) = canvas.image_size();
-                    let zoom = canvas.zoom() * 100.0;
-                    this.info.set_text(&format!("{w} × {h} px   {zoom:.0}%"));
-                }
+                let open = this.canvas.has_image();
+                edit.set_sensitive(open);
+                copy.set_sensitive(open);
+                this.status.follow();
             }
         };
         update();
         self.canvas.connect_changed(update);
         self.connect_shortcuts();
         self.connect_history();
+        self.connect_editor();
 
         let this = self.clone();
         self.win.connect_close_request(move |_| {
-            if this.force_close.get() || this.save_pending() {
+            if this.editor.is_open() {
+                let main = this.clone();
+                this.editor.leave(move || {
+                    // Closing again from inside this signal would be ignored.
+                    glib::idle_add_local_once(move || main.win.close());
+                });
+                return Propagation::Stop;
+            }
+            if this.force_close.get() || !this.canvas.is_dirty() {
                 return Propagation::Proceed;
             }
             this.ask_discard(|this| {
@@ -263,94 +161,6 @@ impl Window {
     fn on_click(self: &Rc<Self>, button: &gtk4::Button, f: fn(&Rc<Self>)) {
         let this = self.clone();
         button.connect_clicked(move |_| f(&this));
-    }
-
-    fn add_tools(self: &Rc<Self>, bar: &gtk4::Box) {
-        let mut group: Option<gtk4::ToggleButton> = None;
-        for (tool, key, tip) in TOOLS {
-            let image = gtk4::DrawingArea::builder()
-                .content_width(20)
-                .content_height(20)
-                .build();
-            image.set_draw_func(move |area, cr, _, _| {
-                let c = area.color();
-                cr.set_source_rgba(
-                    c.red() as f64,
-                    c.green() as f64,
-                    c.blue() as f64,
-                    c.alpha() as f64,
-                );
-                let _ = draw_icon(cr, tool);
-            });
-            let button = gtk4::ToggleButton::builder()
-                .child(&image)
-                .tooltip_text(format!("{tip} ({})", key.to_uppercase()))
-                .focus_on_click(false)
-                .build();
-            button.set_group(group.as_ref());
-            group.get_or_insert_with(|| button.clone());
-            let this = self.clone();
-            button.connect_toggled(move |b| {
-                if b.is_active() {
-                    this.canvas.set_tool(tool);
-                    this.color.set_rgba(&to_rgba(this.canvas.color()));
-                }
-            });
-            bar.append(&button);
-            self.tools.borrow_mut().push((key, button));
-        }
-        self.activate_tool('r');
-    }
-
-    fn activate_tool(&self, key: char) -> bool {
-        let tools = self.tools.borrow();
-        let found = tools
-            .iter()
-            .find(|(k, _)| *k == key)
-            .map(|(_, b)| b.clone());
-        drop(tools);
-        found.inspect(|b| b.set_active(true)).is_some()
-    }
-
-    fn add_style_controls(self: &Rc<Self>, bar: &gtk4::Box) {
-        self.color.set_tooltip_text(Some("Color"));
-        self.color.set_rgba(&to_rgba(DEFAULT_STYLE.color));
-        let canvas = self.canvas.clone();
-        self.color.connect_rgba_notify(move |b| {
-            let c = b.rgba();
-            canvas.set_color(Color {
-                r: c.red() as f64,
-                g: c.green() as f64,
-                b: c.blue() as f64,
-                a: c.alpha() as f64,
-            });
-        });
-        bar.append(&self.color);
-
-        let spin = |label: &str, range: (f64, f64), value: f64, set: fn(&Canvas, f64)| {
-            let spin = gtk4::SpinButton::with_range(range.0, range.1, 1.0);
-            spin.set_value(value);
-            let canvas = self.canvas.clone();
-            spin.connect_value_changed(move |s| set(&canvas, s.value()));
-            bar.append(&gtk4::Label::new(Some(label)));
-            bar.append(&spin);
-        };
-        spin("Width", (1.0, 40.0), DEFAULT_STYLE.width, Canvas::set_width);
-        spin(
-            "Text",
-            (8.0, 200.0),
-            DEFAULT_STYLE.font_size,
-            Canvas::set_font_size,
-        );
-
-        let fill = gtk4::ToggleButton::builder()
-            .label("Fill")
-            .tooltip_text("Fill rectangles and ellipses. Use it to fully hide sensitive content.")
-            .focus_on_click(false)
-            .build();
-        let canvas = self.canvas.clone();
-        fill.connect_toggled(move |b| canvas.set_filled(b.is_active()));
-        bar.append(&fill);
     }
 
     fn connect_shortcuts(self: &Rc<Self>) {
@@ -382,21 +192,77 @@ impl Window {
         });
     }
 
+    fn connect_editor(self: &Rc<Self>) {
+        let this = Rc::downgrade(self);
+        self.editor.connect_saved(move |path| {
+            if let Some(this) = this.upgrade() {
+                this.edited(path);
+            }
+        });
+        // Even hidden, the editor would keep the app running.
+        if let Some(app) = self.win.application() {
+            let (main, editor) = (self.win.clone(), self.editor.win.clone());
+            app.connect_window_removed(move |_, closed| {
+                if *closed == main {
+                    editor.destroy();
+                }
+            });
+        }
+
+        // On the image only, not on the scrollbars around it.
+        if let Some(image) = self.canvas.root.child() {
+            let click = gtk4::GestureClick::new();
+            let this = self.clone();
+            click.connect_released(move |_, presses, _, _| {
+                if presses == 2 {
+                    this.edit();
+                }
+            });
+            image.add_controller(click);
+
+            let menu = gtk4::GestureClick::builder()
+                .button(gdk::BUTTON_SECONDARY)
+                .build();
+            let this = self.clone();
+            menu.connect_pressed(move |gesture, _, x, y| {
+                if let Some(image) = gesture.widget() {
+                    this.show_image_menu(&image, x, y);
+                }
+            });
+            image.add_controller(menu);
+        }
+    }
+
+    fn show_image_menu(self: &Rc<Self>, image: &gtk4::Widget, x: f64, y: f64) {
+        let entry = |f: fn(&Rc<Self>)| -> Box<dyn Fn()> {
+            let this = self.clone();
+            Box::new(move || f(&this))
+        };
+        let entries = vec![
+            ("Copy", entry(|w| w.copy())),
+            ("Edit", entry(|w| w.edit())),
+            ("Save as…", entry(|w| w.save_as())),
+        ];
+        show_menu(image, x, y, entries);
+    }
+
     /// Update the strip and mark the open image in it.
     fn sync_history(&self) {
         self.history.refresh();
-        self.history.select(self.file.borrow().as_deref());
+        self.history.select(self.file().as_deref());
+    }
+
+    /// The file that edits are saved over.
+    fn file(&self) -> Option<PathBuf> {
+        self.file.borrow().as_ref().map(|(path, _)| path.clone())
     }
 
     fn shortcut(self: &Rc<Self>, key: Key, state: ModifierType) -> bool {
         let letter = key.to_lower();
         if state.contains(ModifierType::CONTROL_MASK) {
             match letter {
-                Key::z if state.contains(ModifierType::SHIFT_MASK) => self.canvas.redo(),
-                Key::z => self.canvas.undo(),
-                Key::y => self.canvas.redo(),
-                Key::s if state.contains(ModifierType::SHIFT_MASK) => self.save_as(),
-                Key::s => self.save(),
+                Key::s => self.save_as(),
+                Key::e => self.edit(),
                 Key::c => self.copy(),
                 Key::o => self.open(),
                 _ => return false,
@@ -417,20 +283,36 @@ impl Window {
         if state.contains(ModifierType::ALT_MASK) || !self.canvas.has_image() {
             return false;
         }
-        match key {
-            Key::Delete | Key::BackSpace => self.canvas.delete_selected(),
-            Key::Escape => return self.activate_tool('v'),
-            Key::plus | Key::equal | Key::KP_Add => self.canvas.zoom_by(1.25),
-            Key::minus | Key::KP_Subtract => self.canvas.zoom_by(0.8),
-            Key::_0 | Key::KP_0 => self.canvas.set_zoom(None),
-            Key::_1 | Key::KP_1 => self.canvas.set_zoom(Some(1.0)),
-            _ => return letter.to_unicode().is_some_and(|c| self.activate_tool(c)),
+        if letter == Key::e {
+            self.edit();
+            return true;
         }
-        true
+        zoom_key(&self.canvas, key)
     }
 
     fn say(&self, message: &str) {
-        self.status.set_text(message);
+        self.toast.info(message);
+    }
+
+    fn fail(&self, what: &str, why: &str) {
+        self.toast.error(what, why);
+    }
+
+    fn not_saved(&self, why: &str, place: &Path) {
+        self.fail(&format!("Not saved: {why}"), &place.display().to_string());
+    }
+
+    /// Show where the image comes from.
+    fn set_source(&self, path: Option<&Path>) {
+        self.status.show_name(path);
+        *self.source.borrow_mut() = path.map(Path::to_owned);
+    }
+
+    /// Save edits over this file, which holds the image on show.
+    fn set_file(&self, path: PathBuf) {
+        self.set_source(Some(&path));
+        let time = modified(&path);
+        *self.file.borrow_mut() = Some((path, time));
     }
 
     // --- Capture and open -------------------------------------------------
@@ -439,8 +321,8 @@ impl Window {
         self.capture(mode, Duration::from_secs(self.delay.value() as u64));
     }
 
-    /// Save what is open, take a screenshot after `delay` and show it.
-    /// The window is hidden meanwhile.
+    /// Take a screenshot after `delay` and show it. Our windows are hidden
+    /// meanwhile, and the editor comes back with whatever was drawn in it.
     pub fn capture(self: &Rc<Self>, mode: Mode, delay: Duration) {
         if self.capturing.get() {
             return;
@@ -460,35 +342,56 @@ impl Window {
     /// Select on the live screen and capture only that area, straight into the
     /// user's folder.
     fn shoot_area(self: &Rc<Self>, delay: Duration) {
-        let target = export::new_file(&self.settings.borrow().folder, &export::default_name());
-        let target = match target {
+        let folder = self.settings.borrow().folder.clone();
+        let target = match export::new_file(&folder, &export::default_name()) {
             Ok(target) => target,
-            Err(e) => return self.capture_failed(&format!("Cannot save to the folder: {e}")),
+            Err(e) => {
+                self.capture_failed();
+                return self.not_saved(&e, &folder);
+            }
         };
-        // Selecting takes longer than our window needs to disappear.
-        self.win.set_visible(false);
+        // Selecting takes longer than our windows need to disappear.
+        self.conceal();
         let this = self.clone();
         glib::timeout_add_local_once(delay, move || {
             capture::area(&target, move |outcome| match outcome {
                 Ok(Some(path)) => {
-                    this.capturing.set(false);
+                    this.capture_ended();
                     if this.load(&path) {
                         this.finish_capture(path);
                     }
                     this.win.present();
                 }
                 Ok(None) => this.capture_cancelled(),
-                Err(e) => this.capture_failed(&e.to_string()),
+                Err(e) => {
+                    let (what, why) = e.explain();
+                    this.capture_failed();
+                    this.fail(what, why);
+                }
             });
         });
     }
 
-    /// Hide the window and take the picture. With `may_ask`, a missing
+    /// Take our windows off the screen. False when there were none.
+    fn conceal(&self) -> bool {
+        let windows = [&self.editor.win, &self.win];
+        let visible = windows.iter().any(|w| w.is_visible());
+        windows.into_iter().for_each(hide);
+        visible
+    }
+
+    /// Bring the editor back if it is in use. The caller takes care of the
+    /// main window.
+    fn capture_ended(&self) {
+        self.capturing.set(false);
+        self.editor.win.set_visible(self.editor.is_open());
+    }
+
+    /// Hide the windows and take the picture. With `may_ask`, a missing
     /// permission is asked for once.
     fn shoot(self: &Rc<Self>, mode: Mode, delay: Duration, may_ask: bool) {
         let mut wait = delay;
-        if self.win.is_visible() {
-            self.win.set_visible(false);
+        if self.conceal() {
             wait += HIDE_DELAY;
         }
         let this = self.clone();
@@ -544,7 +447,11 @@ impl Window {
         let path = match outcome {
             Ok(Some(path)) => path,
             Ok(None) => return self.capture_cancelled(),
-            Err(e) => return self.capture_failed(&e.to_string()),
+            Err(e) => {
+                let (what, why) = e.explain();
+                self.capture_failed();
+                return self.fail(what, why);
+            }
         };
         let shot = Pixbuf::from_file(&path);
         let temporary = capture::is_temporary(&path);
@@ -554,7 +461,8 @@ impl Window {
         let shot = match shot {
             Ok(shot) => shot,
             Err(e) => {
-                return self.capture_failed(&format!("Cannot open {}: {e}", path.display()));
+                self.capture_failed();
+                return self.fail("Cannot open the screenshot", e.message());
             }
         };
         if mode != Mode::Area {
@@ -578,10 +486,13 @@ impl Window {
     /// Show a new screenshot and save it right away. `original` is GNOME's
     /// file with the same picture, if it is still there.
     fn keep(self: &Rc<Self>, shot: &Pixbuf, original: Option<&Path>) {
-        self.capturing.set(false);
+        self.capture_ended();
         if self.show(shot) {
-            let saved = export::new_file(&self.settings.borrow().folder, &export::default_name())
-                .and_then(|path| export::save(shot, &path, ImageFormat::Png).map(|()| path));
+            let folder = self.settings.borrow().folder.clone();
+            let saved = export::new_file(&folder, &export::default_name()).and_then(|path| {
+                export::save(shot, &path, ImageFormat::Png)?;
+                Ok(path)
+            });
             match saved {
                 Ok(path) => {
                     self.finish_capture(path);
@@ -592,7 +503,7 @@ impl Window {
                 Err(e) => {
                     // Closing the window now has to ask first.
                     self.canvas.set_dirty(true);
-                    self.say(&format!("Not saved yet: {e}"));
+                    self.not_saved(&e, &folder);
                 }
             }
         }
@@ -601,16 +512,16 @@ impl Window {
 
     /// The new screenshot is on show and saved as `path`.
     fn finish_capture(self: &Rc<Self>, path: PathBuf) {
-        self.say(&format!("Saved {}", path.display()));
-        *self.file.borrow_mut() = Some(path.clone());
+        self.set_file(path.clone());
         self.sync_history();
-        if self.settings.borrow().auto_copy {
-            self.when_active(move |this| {
-                if this.file.borrow().as_ref() == Some(&path) && this.copy_current() {
-                    this.say(&format!("Copied and saved {}", path.display()));
-                }
-            });
+        if !self.settings.borrow().auto_copy {
+            return self.say("Saved");
         }
+        self.when_active(move |this| {
+            if this.file().as_ref() == Some(&path) && this.copy_current() {
+                this.say("Copied and saved");
+            }
+        });
     }
 
     fn discard_original(&self, path: &Path) {
@@ -621,14 +532,12 @@ impl Window {
         }
     }
 
-    fn capture_failed(&self, message: &str) {
-        self.capturing.set(false);
-        self.say(message);
+    fn capture_failed(&self) {
+        self.capture_ended();
         self.win.present();
     }
 
     fn capture_cancelled(&self) {
-        self.capturing.set(false);
         if self.was_visible.get() {
             self.say("Capture cancelled");
             self.win.present();
@@ -636,6 +545,8 @@ impl Window {
             // Started only for this capture: there is nothing to go back to.
             self.win.destroy();
         }
+        // Comes last, so that an editor in use is in front again.
+        self.capture_ended();
     }
 
     /// Bring the window up, unless that would put it into a screenshot.
@@ -660,33 +571,17 @@ impl Window {
 
     /// Open a screenshot from the history. Edits are saved over it.
     fn open_saved(self: &Rc<Self>, path: PathBuf) {
-        if self.capturing.get() || self.file.borrow().as_ref() == Some(&path) {
+        if self.capturing.get() || self.file().as_ref() == Some(&path) {
             return;
         }
         self.settle(move |this| {
-            let shown = match this.take_session(&path) {
-                Some(image) => {
-                    this.display(image);
-                    true
-                }
-                None => this.load(&path),
-            };
-            if shown {
-                this.say(&path.display().to_string());
-                *this.file.borrow_mut() = Some(path);
+            if this.load(&path) {
+                this.set_file(path);
             }
             this.sync_history();
         });
         // While the user is being asked, the old image is still the open one.
         self.sync_history();
-    }
-
-    /// The image as it was left, unless its file was changed by something else.
-    fn take_session(&self, path: &Path) -> Option<Image> {
-        let mut sessions = self.sessions.borrow_mut();
-        let index = sessions.iter().position(|(p, ..)| p == path)?;
-        let (_, time, image) = sessions.remove(index);
-        (time.is_some() && time == modified(path)).then_some(image)
     }
 
     /// Open an existing image. It is never overwritten without asking.
@@ -695,12 +590,12 @@ impl Window {
             Ok(pixbuf) => {
                 let shown = self.show(&pixbuf);
                 if shown {
-                    self.say(&path.display().to_string());
+                    self.set_source(Some(path));
                 }
                 shown
             }
             Err(e) => {
-                self.say(&format!("Cannot open {}: {e}", path.display()));
+                self.fail(&format!("Cannot open {}", file_name(path)), e.message());
                 false
             }
         }
@@ -709,31 +604,20 @@ impl Window {
     fn show(&self, pixbuf: &Pixbuf) -> bool {
         match new_image(pixbuf) {
             Ok(image) => {
-                self.display(image);
+                // Whatever went wrong before was about another image.
+                self.toast.hide();
+                self.set_source(None);
+                self.file.take();
+                self.canvas.put(image);
+                self.pages.set_visible_child_name("image");
+                self.history.select(None);
                 true
             }
             Err(e) => {
-                self.say(&format!("Cannot show the image: {e}"));
+                self.fail("Cannot show the image", &e);
                 false
             }
         }
-    }
-
-    /// Replace the image on show, which stays editable for a later visit.
-    fn display(&self, image: Image) {
-        let old = self.canvas.take();
-        if let (Some(path), Some(old)) = (self.file.take(), old) {
-            let mut sessions = self.sessions.borrow_mut();
-            sessions.retain(|(p, ..)| *p != path);
-            if sessions.len() >= MAX_SESSIONS {
-                sessions.remove(0);
-            }
-            let time = modified(&path);
-            sessions.push((path, time, old));
-        }
-        self.canvas.put(image);
-        self.pages.set_visible_child_name("editor");
-        self.history.select(None);
     }
 
     fn open(self: &Rc<Self>) {
@@ -759,29 +643,13 @@ impl Window {
         });
     }
 
-    /// Run `then` once no edits can get lost: they are saved over the current
-    /// file, or the user agreed to drop them.
+    /// Run `then` once a screenshot that could not be saved can no longer get
+    /// lost, or the user agreed to drop it.
     fn settle(self: &Rc<Self>, then: impl FnOnce(&Rc<Self>) + 'static) {
-        if self.save_pending() {
-            then(self);
-        } else {
+        if self.canvas.is_dirty() {
             self.ask_discard(then);
-        }
-    }
-
-    /// Save edits over the current file. False when unsaved edits remain.
-    fn save_pending(&self) -> bool {
-        if !self.canvas.is_dirty() {
-            return true;
-        }
-        let file = self.file.borrow().clone();
-        let Some(path) = file else { return false };
-        match self.write(&path) {
-            Ok(_) => true,
-            Err(e) => {
-                self.say(&format!("Saving failed: {e}"));
-                false
-            }
+        } else {
+            then(self);
         }
     }
 
@@ -792,32 +660,55 @@ impl Window {
             let dialog = gtk4::AlertDialog::builder()
                 .modal(true)
                 .message("Discard unsaved image?")
-                .detail("Unsaved changes to this image will be lost.")
+                .detail("This screenshot has not been saved and will be lost.")
                 .buttons(["Go back", "Discard"])
                 .cancel_button(0)
                 .default_button(0)
                 .build();
             if dialog.choose_future(Some(&this.win)).await == Ok(1) {
-                // Do not bring the dropped edits back later.
-                this.file.take();
                 then(&this);
             }
         });
     }
 
-    // --- Save and copy ----------------------------------------------------
+    // --- Edit, save and copy ----------------------------------------------
 
-    /// Save over the current file, or ask for a place when there is none.
-    fn save(self: &Rc<Self>) {
-        if !self.canvas.has_image() {
-            return;
-        }
+    /// Open the image in the editor.
+    fn edit(&self) {
         let file = self.file.borrow().clone();
-        match file.map(|path| self.write(&path)) {
-            Some(Ok(path)) => self.say(&format!("Saved over {}", path.display())),
-            Some(Err(e)) => self.say(&format!("Saving failed: {e}")),
-            None => self.save_as(),
+        if let Some((path, time)) = file {
+            // Another app may have saved it since. Do not undo its work.
+            let now = modified(&path);
+            if now.is_some() && now != time {
+                if !self.load(&path) {
+                    return;
+                }
+                self.set_file(path);
+                self.sync_history();
+            }
         }
+        if self.canvas.has_image() {
+            let source = self.source.borrow().clone();
+            self.editor.edit(Job {
+                viewer: &self.canvas,
+                name: source.as_deref(),
+                file: self.file(),
+                folder: self.settings.borrow().folder.clone(),
+            });
+        }
+    }
+
+    /// The editor saved its image as `path`: show the result.
+    fn edited(&self, path: PathBuf) {
+        // A screenshot taken meanwhile may not be saved yet. Do not drop it.
+        if !self.canvas.is_dirty() || self.editor.is_editing(&self.canvas) {
+            if self.load(&path) {
+                self.say(&format!("Saved {}", file_name(&path)));
+                self.set_file(path);
+            }
+            self.win.present();
+        }
+        self.sync_history();
     }
 
     fn save_as(self: &Rc<Self>) {
@@ -825,28 +716,20 @@ impl Window {
             return;
         }
         let this = self.clone();
+        let folder = self.settings.borrow().folder.clone();
         glib::spawn_future_local(async move {
-            let dialog = gtk4::FileDialog::builder()
-                .title("Save as")
-                .initial_name(export::default_name())
-                .build();
-            let folder = this.settings.borrow().folder.clone();
-            if folder.is_dir() {
-                dialog.set_initial_folder(Some(&gio::File::for_path(folder)));
-            }
-            let Ok(file) = dialog.save_future(Some(&this.win)).await else {
-                return;
+            let path = match ask_save_path(&this.win, &folder).await {
+                Some(Ok(path)) => path,
+                Some(Err(e)) => return this.fail(e, ""),
+                None => return,
             };
-            let Some(path) = file.path() else {
-                return this.say("Images can only be saved to a folder on this computer");
-            };
-            match this.write(&path) {
+            match this.canvas.save(&path) {
                 Ok(saved) => {
-                    this.say(&format!("Saved {}", saved.display()));
-                    *this.file.borrow_mut() = Some(saved);
+                    this.say(&format!("Saved as {}", file_name(&saved)));
+                    this.set_file(saved);
                     this.sync_history();
                 }
-                Err(e) => this.say(&format!("Saving failed: {e}")),
+                Err(e) => this.not_saved(&e, &path),
             }
         });
     }
@@ -871,7 +754,7 @@ impl Window {
                     this.history.set_folder(&this.settings.borrow().folder);
                     this.sync_history();
                 }
-                None => this.say("Images can only be saved to a folder on this computer"),
+                None => this.fail(LOCAL_ONLY, ""),
             }
         });
     }
@@ -880,7 +763,7 @@ impl Window {
         change(&mut self.settings.borrow_mut());
         match self.settings.borrow().save(&Settings::path()) {
             Ok(()) => self.say(message),
-            Err(e) => self.say(&format!("Cannot save the settings: {e}")),
+            Err(e) => self.fail("Cannot save the settings", &e),
         }
     }
 
@@ -889,14 +772,23 @@ impl Window {
         glib::spawn_future_local(async move {
             let folder = this.settings.borrow().folder.clone();
             if !folder.is_dir() {
-                return this.say(&format!(
-                    "The folder {} does not exist yet",
-                    folder.display()
-                ));
+                let place = folder.display().to_string();
+                return this.fail("The save folder does not exist yet", &place);
             }
             let launcher = gtk4::FileLauncher::new(Some(&gio::File::for_path(folder)));
             if let Err(e) = launcher.launch_future(Some(&this.win)).await {
-                this.say(&format!("Cannot open the folder: {e}"));
+                this.fail("Cannot open the folder", e.message());
+            }
+        });
+    }
+
+    fn choose_shortcut(self: &Rc<Self>) {
+        let this = Rc::downgrade(self);
+        shortcut::choose(&self.win, move |outcome| {
+            let Some(this) = this.upgrade() else { return };
+            match outcome {
+                Ok(message) => this.say(&message),
+                Err(e) => this.fail("The shortcut was not changed", &e),
             }
         });
     }
@@ -978,6 +870,9 @@ impl Window {
                 "GNOME's own copies stay in Pictures",
             ],
         );
+        add(&options, "Capture shortcut…", "shortcut", |w| {
+            w.choose_shortcut()
+        });
         menu.append_section(None, &options);
         gtk4::MenuButton::builder()
             .icon_name("open-menu-symbolic")
@@ -986,18 +881,9 @@ impl Window {
             .build()
     }
 
-    fn write(&self, path: &Path) -> Result<PathBuf, String> {
-        let (path, format) = export::target(path)?;
-        let pixbuf = self.canvas.render(format == ImageFormat::Jpeg)?;
-        export::save(&pixbuf, &path, format)?;
-        self.canvas.set_dirty(false);
-        self.history.refresh();
-        Ok(path)
-    }
-
     fn copy(&self) {
         if self.canvas.has_image() && self.copy_current() {
-            self.say("Image copied to the clipboard");
+            self.say("Copied");
         }
     }
 
@@ -1012,7 +898,7 @@ impl Window {
                 true
             }
             Err(e) => {
-                self.say(&format!("Copying failed: {e}"));
+                self.fail("Not copied", &e);
                 false
             }
         }
@@ -1020,16 +906,12 @@ impl Window {
 
     /// Copy a screenshot from the history without opening it.
     fn copy_saved(&self, path: &Path) {
-        if self.file.borrow().as_deref() == Some(path) {
-            // The file may lack the latest edits.
-            return self.copy();
-        }
         match Pixbuf::from_file(path) {
             Ok(pixbuf) => {
                 self.set_clipboard(&pixbuf);
-                self.say(&format!("Copied {}", path.display()));
+                self.say(&format!("Copied {}", file_name(path)));
             }
-            Err(e) => self.say(&format!("Copying failed: {e}")),
+            Err(e) => self.fail("Not copied", e.message()),
         }
     }
 
@@ -1037,10 +919,6 @@ impl Window {
         let texture = gdk::Texture::for_pixbuf(pixbuf);
         self.win.clipboard().set_texture(&texture);
     }
-}
-
-fn to_rgba(c: Color) -> gdk::RGBA {
-    gdk::RGBA::new(c.r as f32, c.g as f32, c.b as f32, c.a as f32)
 }
 
 fn placeholder() -> gtk4::Box {
@@ -1056,96 +934,4 @@ fn placeholder() -> gtk4::Box {
     content.append(&icon);
     content.append(&label);
     content
-}
-
-/// Tool icons on a 20 × 20 grid, drawn here because icon themes lack most of them.
-fn draw_icon(cr: &Context, tool: Tool) -> Result<(), cairo::Error> {
-    cr.set_line_width(2.0);
-    cr.set_line_cap(cairo::LineCap::Round);
-    cr.set_line_join(cairo::LineJoin::Round);
-    let path = |points: &[(f64, f64)]| {
-        for (x, y) in points {
-            cr.line_to(*x, *y);
-        }
-    };
-    let glyph = |text: &str, size: f64| -> Result<(), cairo::Error> {
-        cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
-        cr.set_font_size(size);
-        let e = cr.text_extents(text)?;
-        cr.move_to(
-            10.0 - e.width() / 2.0 - e.x_bearing(),
-            10.0 - e.height() / 2.0 - e.y_bearing(),
-        );
-        cr.show_text(text)
-    };
-    match tool {
-        Tool::Select => {
-            path(&[
-                (5.0, 2.0),
-                (5.0, 16.0),
-                (8.5, 12.5),
-                (11.0, 18.0),
-                (13.0, 17.0),
-                (10.5, 11.8),
-                (15.0, 11.5),
-            ]);
-            cr.close_path();
-            cr.fill()
-        }
-        Tool::Shape(Kind::Rect) => {
-            cr.rectangle(3.0, 4.0, 14.0, 12.0);
-            cr.stroke()
-        }
-        Tool::Shape(Kind::Ellipse) => {
-            cr.arc(10.0, 10.0, 7.0, 0.0, std::f64::consts::TAU);
-            cr.stroke()
-        }
-        Tool::Shape(Kind::Line) => {
-            path(&[(3.0, 17.0), (17.0, 3.0)]);
-            cr.stroke()
-        }
-        Tool::Shape(Kind::Arrow) => {
-            draw_arrow(cr, Point::new(3.0, 17.0), Point::new(18.0, 2.0), 2.0)
-        }
-        Tool::Pen => {
-            cr.move_to(2.0, 14.0);
-            cr.curve_to(6.0, 0.0, 9.0, 4.0, 9.0, 10.0);
-            cr.curve_to(9.0, 18.0, 14.0, 18.0, 18.0, 6.0);
-            cr.stroke()
-        }
-        Tool::Shape(Kind::Highlight) => {
-            cr.set_line_width(7.0);
-            cr.set_line_cap(cairo::LineCap::Butt);
-            path(&[(3.0, 8.0), (17.0, 8.0)]);
-            cr.stroke()?;
-            cr.set_line_width(2.0);
-            path(&[(3.0, 16.0), (17.0, 16.0)]);
-            cr.stroke()
-        }
-        Tool::Text => glyph("T", 18.0),
-        Tool::Number => {
-            cr.arc(10.0, 10.0, 8.0, 0.0, std::f64::consts::TAU);
-            cr.stroke()?;
-            glyph("1", 11.0)
-        }
-        Tool::Shape(Kind::Pixelate) => {
-            for i in 0..16 {
-                if (i / 4 + i % 4) % 2 == 0 {
-                    cr.rectangle(
-                        2.0 + (i % 4) as f64 * 4.0,
-                        2.0 + (i / 4) as f64 * 4.0,
-                        4.0,
-                        4.0,
-                    );
-                }
-            }
-            cr.fill()
-        }
-        Tool::Crop => {
-            path(&[(5.0, 1.0), (5.0, 15.0), (19.0, 15.0)]);
-            cr.stroke()?;
-            path(&[(1.0, 5.0), (15.0, 5.0), (15.0, 19.0)]);
-            cr.stroke()
-        }
-    }
 }

@@ -3,6 +3,7 @@
 use gtk4::cairo::ImageSurface;
 use gtk4::gdk_pixbuf::{Colorspace, Pixbuf};
 use gtk4::glib;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,7 +18,8 @@ pub fn target(path: &Path) -> Result<(PathBuf, ImageFormat), String> {
         let path = path.with_extension("png");
         // The file dialog only asked about the name without ".png".
         if path.exists() {
-            return Err(format!("{} already exists", path.display()));
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            return Err(format!("{name} already exists"));
         }
         return Ok((path, ImageFormat::Png));
     };
@@ -65,17 +67,29 @@ pub fn save(pixbuf: &Pixbuf, path: &Path, format: ImageFormat) -> Result<(), Str
         .ok_or("Missing file name")?
         .to_string_lossy();
     let part = path.with_file_name(format!(".{name}.{}.part", std::process::id()));
-    let result = match format {
-        ImageFormat::Png => pixbuf.savev(&part, "png", &[]),
-        ImageFormat::Jpeg => pixbuf.savev(&part, "jpeg", &[("quality", "92")]),
+    let data = match format {
+        ImageFormat::Png => pixbuf.save_to_bufferv("png", &[]),
+        ImageFormat::Jpeg => pixbuf.save_to_bufferv("jpeg", &[("quality", "92")]),
     };
-    let result = result
-        .map_err(|e| e.message().to_owned())
-        .and_then(|()| std::fs::rename(&part, path).map_err(|e| e.to_string()));
+    let data = data.map_err(|e| e.message().to_owned())?;
+    let result = std::fs::write(&part, data)
+        .and_then(|()| std::fs::rename(&part, path))
+        .map_err(|e| reason(&e));
     if result.is_err() {
         let _ = std::fs::remove_file(&part);
     }
     result
+}
+
+/// Why a file could not be written, in plain words.
+fn reason(e: &io::Error) -> String {
+    match e.kind() {
+        ErrorKind::PermissionDenied => "no permission to write to this folder".into(),
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "the disk is full".into(),
+        ErrorKind::ReadOnlyFilesystem => "this disk is read-only".into(),
+        ErrorKind::NotFound => "the folder does not exist".into(),
+        _ => e.to_string(),
+    }
 }
 
 /// File name for a new screenshot, without a folder.
@@ -87,7 +101,7 @@ pub fn default_name() -> String {
 
 /// An unused path in `folder`, which is created when missing.
 pub fn new_file(folder: &Path, name: &str) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    std::fs::create_dir_all(folder).map_err(|e| reason(&e))?;
     let stem = name.trim_end_matches(".png");
     let numbered = (1..).map(|i| folder.join(format!("{stem}-{i}.png")));
     std::iter::once(folder.join(name))
@@ -131,6 +145,9 @@ mod tests {
         std::fs::create_dir(folder.join("taken.png")).unwrap();
         assert!(save(&pixbuf, &folder.join("taken.png"), ImageFormat::Png).is_err());
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+
+        let gone = save(&pixbuf, &dir.join("gone/s.png"), ImageFormat::Png);
+        assert_eq!(gone.unwrap_err(), "the folder does not exist");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -1,7 +1,9 @@
 //! The drawing area: view transform, mouse handling and text entry.
 
+use super::frame::{self, Action};
+use super::style_bar::{INK, MARKER};
 use crate::document::Document;
-use crate::export;
+use crate::export::{self, ImageFormat};
 use crate::render;
 use crate::shapes::{Color, Item, Kind, Point, Rect, Shape, Style, constrain};
 use gtk4::cairo::{self, Context, ImageSurface};
@@ -10,7 +12,15 @@ use gtk4::gdk_pixbuf::Pixbuf;
 use gtk4::glib::{self, Propagation};
 use gtk4::prelude::*;
 use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+
+const DEFAULT_STYLE: Style = Style {
+    color: INK[0].1,
+    width: 4.0,
+    font_size: 24.0,
+    filled: false,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -36,9 +46,12 @@ enum Drag {
         handle: usize,
         original: Item,
     },
-    Crop {
+    /// The crop frame, in widget coordinates.
+    Frame {
+        action: Action,
         start: Point,
-        to: Point,
+        /// What to go back to when this was only a click.
+        before: Option<Rect>,
     },
     /// Text entry opens on release, so that the click does not close it again.
     Text {
@@ -49,12 +62,35 @@ enum Drag {
 struct Inner {
     image: Option<Image>,
     tool: Tool,
+    /// Where cropping goes back to.
+    previous_tool: Tool,
+    /// The part of the image that cropping will keep once it is confirmed.
+    crop_frame: Option<Rect>,
     style: Style,
     /// The marker has a color of its own; red marker is rarely wanted.
     marker_color: Color,
     /// Screen pixels per image pixel; `None` fits the window.
     zoom: Option<f64>,
     drag: Option<Drag>,
+}
+
+impl Inner {
+    fn selected(&self) -> Option<&Item> {
+        let (_, doc) = self.image.as_ref()?;
+        doc.state.items.get(doc.selected?)
+    }
+
+    /// The look of whatever the tool draws next.
+    fn next_style(&self) -> Style {
+        let color = match self.tool {
+            Tool::Shape(Kind::Highlight) => self.marker_color,
+            _ => self.style.color,
+        };
+        Style {
+            color,
+            ..self.style
+        }
+    }
 }
 
 /// Maps image coordinates to widget coordinates.
@@ -72,6 +108,16 @@ impl View {
 
     fn to_image(self, p: Point) -> Point {
         Point::new((p.x - self.dx) / self.scale, (p.y - self.dy) / self.scale)
+    }
+
+    fn rect_to_widget(self, r: Rect) -> Rect {
+        let end = Point::new(r.x + r.w, r.y + r.h);
+        Rect::from_points(self.to_widget(Point::new(r.x, r.y)), self.to_widget(end))
+    }
+
+    fn rect_to_image(self, r: Rect) -> Rect {
+        let end = Point::new(r.x + r.w, r.y + r.h);
+        Rect::from_points(self.to_image(Point::new(r.x, r.y)), self.to_image(end))
     }
 }
 
@@ -93,11 +139,15 @@ pub struct Canvas {
     area: gtk4::DrawingArea,
     inner: RefCell<Inner>,
     editing_text: Cell<bool>,
+    /// Where the mouse is, and the name of the cursor it shows.
+    pointer: Cell<Point>,
+    cursor: Cell<&'static str>,
     changed: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
 impl Canvas {
-    pub fn new(style: Style) -> Rc<Self> {
+    /// With [`Tool::Select`] and nothing drawn, it just shows an image.
+    pub fn new(tool: Tool) -> Rc<Self> {
         let area = gtk4::DrawingArea::builder()
             .focusable(true)
             .hexpand(true)
@@ -109,18 +159,17 @@ impl Canvas {
             area,
             inner: RefCell::new(Inner {
                 image: None,
-                tool: Tool::Shape(Kind::Rect),
-                style,
-                marker_color: Color {
-                    r: 1.0,
-                    g: 0.92,
-                    b: 0.2,
-                    a: 1.0,
-                },
+                tool,
+                previous_tool: Tool::Select,
+                crop_frame: None,
+                style: DEFAULT_STYLE,
+                marker_color: MARKER[0].1,
                 zoom: None,
                 drag: None,
             }),
             editing_text: Cell::new(false),
+            pointer: Cell::new(Point::new(0.0, 0.0)),
+            cursor: Cell::new(""),
             changed: RefCell::new(None),
         });
         canvas.connect_events();
@@ -166,6 +215,14 @@ impl Canvas {
         });
         self.area.add_controller(click);
 
+        let hover = gtk4::EventControllerMotion::new();
+        let this = self.clone();
+        hover.connect_motion(move |_, x, y| {
+            this.pointer.set(Point::new(x, y));
+            this.update_cursor();
+        });
+        self.area.add_controller(hover);
+
         let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
         scroll.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let this = self.clone();
@@ -183,9 +240,15 @@ impl Canvas {
         *self.changed.borrow_mut() = Some(Rc::new(f));
     }
 
+    /// Take the keyboard focus.
+    pub fn focus(&self) {
+        self.area.grab_focus();
+    }
+
     /// Redraw and tell the window. Must not be called while `inner` is borrowed.
     fn refresh(&self) {
         self.area.queue_draw();
+        self.update_cursor();
         let changed = self.changed.borrow().clone();
         if let Some(changed) = changed {
             changed();
@@ -200,19 +263,61 @@ impl Canvas {
             let mut inner = self.inner.borrow_mut();
             inner.image = Some(image);
             inner.drag = None;
+            inner.crop_frame = None;
         }
         self.set_zoom(None);
         self.area.grab_focus();
     }
 
-    /// Hand out the current image with its undo history.
-    pub fn take(&self) -> Option<Image> {
-        let mut inner = self.inner.borrow_mut();
-        inner.drag = None;
-        let mut image = inner.image.take()?;
-        image.1.commit();
-        image.1.selected = None;
-        Some(image)
+    /// Let go of the image and everything drawn on it.
+    pub fn clear(&self) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.image = None;
+            inner.drag = None;
+            inner.crop_frame = None;
+        }
+        self.refresh();
+    }
+
+    /// The image without anything drawn on it, to be edited elsewhere. The
+    /// pixels are shared, as drawing never changes them.
+    pub fn original(&self) -> Option<Image> {
+        let inner = self.inner.borrow();
+        let (surface, _) = inner.image.as_ref()?;
+        let doc = Document::new(surface.width() as f64, surface.height() as f64);
+        Some((surface.clone(), doc))
+    }
+
+    /// Whether this canvas works on an image from the `original` of the other.
+    pub fn shares_image(&self, other: &Canvas) -> bool {
+        let pixels = |canvas: &Canvas| {
+            let inner = canvas.inner.borrow();
+            inner.image.as_ref().map(|(s, _)| s.to_raw_none())
+        };
+        self.has_image() && pixels(self) == pixels(other)
+    }
+
+    /// End what is still in progress: a drag, or the writing of a text.
+    pub fn settle(self: &Rc<Self>) {
+        self.release();
+        let mut next = self.area.first_child();
+        while let Some(child) = next {
+            next = child.next_sibling();
+            if let Some(entry) = child.downcast_ref::<gtk4::Popover>() {
+                entry.popdown();
+            }
+        }
+    }
+
+    /// Write the image with everything drawn on it. Returns the file, whose
+    /// name may have got an extension.
+    pub fn save(&self, path: &Path) -> Result<PathBuf, String> {
+        let (path, format) = export::target(path)?;
+        let pixbuf = self.render(format == ImageFormat::Jpeg)?;
+        export::save(&pixbuf, &path, format)?;
+        self.set_dirty(false);
+        Ok(path)
     }
 
     pub fn render(&self, white: bool) -> Result<Pixbuf, String> {
@@ -248,11 +353,62 @@ impl Canvas {
     }
 
     pub fn undo(&self) {
-        self.with_doc(Document::undo);
+        // A crop frame is newer than any edit.
+        if !self.drop_frame() {
+            self.with_doc(Document::undo);
+        }
     }
 
     pub fn redo(&self) {
+        self.drop_frame();
         self.with_doc(Document::redo);
+    }
+
+    // --- Crop -------------------------------------------------------------
+
+    /// Whether a crop frame waits for its confirmation.
+    pub fn has_frame(&self) -> bool {
+        self.inner.borrow().crop_frame.is_some()
+    }
+
+    fn drop_frame(&self) -> bool {
+        let dropped = self.inner.borrow_mut().crop_frame.take().is_some();
+        if dropped {
+            self.refresh();
+        }
+        dropped
+    }
+
+    /// Crop to the frame and go back to the tool used before. Does nothing
+    /// without a frame.
+    pub fn apply_crop(self: &Rc<Self>) {
+        if self.has_frame() {
+            // It may still be dragged when this comes from the keyboard.
+            self.release();
+        }
+        let frame = {
+            let mut inner = self.inner.borrow_mut();
+            let Some(frame) = inner.crop_frame.take() else {
+                return;
+            };
+            inner.tool = inner.previous_tool;
+            frame
+        };
+        self.with_doc(|doc| {
+            doc.crop(frame);
+        });
+    }
+
+    /// Give up the crop frame, or else the selection. False without either.
+    pub fn step_back(&self) -> bool {
+        if self.drop_frame() {
+            return true;
+        }
+        let selected = self.inner.borrow().selected().is_some();
+        if selected {
+            self.with_doc(|doc| doc.selected = None);
+        }
+        selected
     }
 
     pub fn delete_selected(&self) {
@@ -272,7 +428,7 @@ impl Canvas {
     }
 
     pub fn can_undo(&self) -> bool {
-        self.query(Document::can_undo)
+        self.has_frame() || self.query(Document::can_undo)
     }
 
     pub fn can_redo(&self) -> bool {
@@ -286,32 +442,43 @@ impl Canvas {
 
     // --- Tool and style -------------------------------------------------
 
-    pub fn set_tool(&self, tool: Tool) {
-        self.inner.borrow_mut().tool = tool;
-        self.with_doc(|doc| doc.selected = None);
-        let cursor = if tool == Tool::Select {
-            "default"
-        } else {
-            "crosshair"
-        };
-        self.area.set_cursor_from_name(Some(cursor));
+    pub fn tool(&self) -> Tool {
+        self.inner.borrow().tool
     }
 
-    /// Color that the current tool draws with.
-    pub fn color(&self) -> Color {
+    pub fn set_tool(&self, tool: Tool) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            if tool == Tool::Crop && inner.tool != Tool::Crop {
+                inner.previous_tool = inner.tool;
+            }
+            inner.tool = tool;
+            inner.crop_frame = None;
+            if matches!(inner.drag, Some(Drag::Frame { .. })) {
+                inner.drag = None;
+            }
+        }
+        self.with_doc(|doc| doc.selected = None);
+    }
+
+    /// What a change of style is for: the selected object, given as the tool
+    /// that draws such objects, or else whatever the current tool draws next.
+    pub fn subject(&self) -> (Tool, Style) {
         let inner = self.inner.borrow();
-        match inner.tool {
-            Tool::Shape(Kind::Highlight) => inner.marker_color,
-            _ => inner.style.color,
+        match inner.selected() {
+            Some(item) => (tool_for(&item.shape), item.style),
+            None => (inner.tool, inner.next_style()),
         }
     }
 
     pub fn set_color(&self, color: Color) {
+        let marker = self.subject().0 == Tool::Shape(Kind::Highlight);
         {
             let mut inner = self.inner.borrow_mut();
-            match inner.tool {
-                Tool::Shape(Kind::Highlight) => inner.marker_color = color,
-                _ => inner.style.color = color,
+            if marker {
+                inner.marker_color = color;
+            } else {
+                inner.style.color = color;
             }
         }
         self.restyle_selected(|s| s.color = color);
@@ -422,26 +589,62 @@ impl Canvas {
         render::paint(cr, base, &doc.state)?;
         cr.restore()?;
 
-        if let Some(item) = doc.selected.and_then(|i| doc.state.items.get(i)) {
+        if let Some(item) = inner.selected() {
             draw_selection(cr, view, item)?;
         }
-        if let Some(Drag::Crop { start, to }) = &inner.drag {
-            let (a, b) = (view.to_widget(*start), view.to_widget(*to));
-            let r = Rect::from_points(a, b);
-            cr.set_fill_rule(cairo::FillRule::EvenOdd);
-            cr.rectangle(0.0, 0.0, w, h);
-            cr.rectangle(r.x, r.y, r.w, r.h);
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.55);
-            cr.fill()?;
-            cr.rectangle(r.x, r.y, r.w, r.h);
-            cr.set_source_rgb(1.0, 1.0, 1.0);
-            cr.set_line_width(1.0);
-            cr.stroke()?;
+        if let Some(r) = inner.crop_frame {
+            frame::draw(cr, (w, h), view.rect_to_widget(r), (r.w, r.h))?;
         }
         Ok(())
     }
 
     // --- Mouse ----------------------------------------------------------------
+
+    fn update_cursor(&self) {
+        let name = {
+            let inner = self.inner.borrow();
+            if inner.drag.is_some() {
+                return;
+            }
+            self.cursor_at(&inner, self.pointer.get())
+        };
+        if self.cursor.replace(name) != name {
+            self.area.set_cursor_from_name(Some(name));
+        }
+    }
+
+    /// The cursor that announces what a drag from `at` would do.
+    fn cursor_at(&self, inner: &Inner, at: Point) -> &'static str {
+        let nothing = match inner.tool {
+            Tool::Select => "default",
+            _ => "crosshair",
+        };
+        let Some((_, doc)) = &inner.image else {
+            return nothing;
+        };
+        let view = self.view(inner, doc.state.crop);
+        if inner.tool == Tool::Crop {
+            let frame = inner.crop_frame.map(|r| view.rect_to_widget(r));
+            return frame::cursor(frame, at);
+        }
+        let Some(item) = inner.selected() else {
+            return nothing;
+        };
+        if let Some(i) = handle_at(item, view, at) {
+            let (handle, b) = (item.handles()[i], item.bounds());
+            let (dx, dy) = (handle.x - b.x - b.w / 2.0, handle.y - b.y - b.h / 2.0);
+            return if dx * dy < 0.0 {
+                "nesw-resize"
+            } else {
+                "nwse-resize"
+            };
+        }
+        if item.hit(view.to_image(at), GRAB / view.scale / 2.0) {
+            "move"
+        } else {
+            nothing
+        }
+    }
 
     fn press(&self, at: Point) {
         self.area.grab_focus();
@@ -455,18 +658,25 @@ impl Canvas {
             };
             let view = self.view(&inner, crop);
             let p = view.to_image(at);
-            let (tool, mut style) = (inner.tool, inner.style);
-            if tool == Tool::Shape(Kind::Highlight) {
-                style.color = inner.marker_color;
-            }
+            let (tool, style, before) = (inner.tool, inner.next_style(), inner.crop_frame);
             let Some((_, doc)) = &mut inner.image else {
                 return;
             };
             // Finish a drag that lost its release event.
             doc.commit();
+            // What was just drawn can be adjusted without changing the tool.
+            let adjusted = match tool {
+                Tool::Select | Tool::Crop => None,
+                _ => adjust(doc, view, at),
+            };
             let drag = match tool {
+                _ if adjusted.is_some() => adjusted,
                 Tool::Select => select(doc, view, at),
-                Tool::Crop => Some(Drag::Crop { start: p, to: p }),
+                Tool::Crop => Some(Drag::Frame {
+                    action: Action::new(before.map(|r| view.rect_to_widget(r)), at),
+                    start: at,
+                    before,
+                }),
                 Tool::Text => Some(Drag::Text { at: p }),
                 Tool::Shape(kind) => {
                     let shape = Shape::TwoPoint { kind, a: p, b: p };
@@ -497,7 +707,8 @@ impl Canvas {
             let Some(crop) = inner.image.as_ref().map(|(_, d)| d.state.crop) else {
                 return;
             };
-            let p = self.view(inner, crop).to_image(at);
+            let view = self.view(inner, crop);
+            let p = view.to_image(at);
             let Some((_, doc)) = &mut inner.image else {
                 return;
             };
@@ -536,7 +747,11 @@ impl Canvas {
                         doc.state.items[i] = item;
                     }
                 }
-                Some(Drag::Crop { to, .. }) => *to = p,
+                Some(Drag::Frame { action, start, .. }) => {
+                    let bounds = view.rect_to_widget(crop);
+                    let frame = action.apply(at.x - start.x, at.y - start.y, bounds);
+                    inner.crop_frame = Some(view.rect_to_image(frame).round());
+                }
                 Some(Drag::Text { .. }) | None => return,
             }
         }
@@ -546,11 +761,15 @@ impl Canvas {
     fn release(self: &Rc<Self>) {
         let mut text_at = None;
         {
-            let mut inner = self.inner.borrow_mut();
+            let mut guard = self.inner.borrow_mut();
+            let inner = &mut *guard;
             let Some(drag) = inner.drag.take() else {
                 return;
             };
-            let keep_selection = inner.tool == Tool::Select;
+            let Some(crop) = inner.image.as_ref().map(|(_, d)| d.state.crop) else {
+                return;
+            };
+            let view = self.view(inner, crop);
             let Some((_, doc)) = &mut inner.image else {
                 return;
             };
@@ -560,16 +779,30 @@ impl Canvas {
                     // A plain click is not a shape.
                     if bounds.is_none_or(|b| b.w.hypot(b.h) < 3.0) {
                         doc.cancel();
+                    } else {
+                        doc.selected = doc.state.items.len().checked_sub(1);
                     }
                 }
-                Drag::Crop { start, to } => {
-                    doc.crop(Rect::from_points(start, to));
+                Drag::Move { start, original } => {
+                    let item = doc.selected.and_then(|i| doc.state.items.get(i));
+                    // A click on the text that was just written edits it.
+                    if inner.tool == Tool::Text && item == Some(&original) {
+                        text_at = Some(start);
+                    }
+                }
+                Drag::Frame { before, .. } => {
+                    let usable = |r| frame::is_usable(view.rect_to_widget(r));
+                    if !inner.crop_frame.is_some_and(usable) {
+                        inner.crop_frame = before;
+                    }
                 }
                 Drag::Text { at } => text_at = Some(at),
-                Drag::Pen | Drag::Move { .. } | Drag::Resize { .. } => {}
+                Drag::Pen | Drag::Resize { .. } => {}
             }
             doc.commit();
-            if !keep_selection {
+            // The next stroke often starts right beside the last one, where the
+            // handles of a selection would get in its way.
+            if matches!(inner.tool, Tool::Pen | Tool::Shape(Kind::Highlight)) {
                 doc.selected = None;
             }
         }
@@ -581,13 +814,22 @@ impl Canvas {
     }
 
     fn double_click(self: &Rc<Self>, at: Point) {
-        if self.inner.borrow().tool != Tool::Select {
+        let tool = self.tool();
+        if !matches!(tool, Tool::Select | Tool::Crop) {
             return;
         }
         self.release();
-        let crop = self.query(|d| Some(d.state.crop));
-        if let Some(crop) = crop {
-            let p = self.view(&self.inner.borrow(), crop).to_image(at);
+        let Some(crop) = self.query(|d| Some(d.state.crop)) else {
+            return;
+        };
+        let (p, in_frame) = {
+            let inner = self.inner.borrow();
+            let p = self.view(&inner, crop).to_image(at);
+            (p, inner.crop_frame.is_some_and(|r| r.contains(p)))
+        };
+        if in_frame {
+            self.apply_crop();
+        } else if tool == Tool::Select {
             self.edit_text(p, false);
         }
     }
@@ -689,15 +931,21 @@ impl Canvas {
         let keys = gtk4::EventControllerKey::new();
         keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let (flag, target) = (cancelled.clone(), popover.downgrade());
-        keys.connect_key_pressed(move |_, key, _, state| {
-            let done = matches!(key, Key::Return | Key::KP_Enter)
-                && state.contains(ModifierType::CONTROL_MASK);
-            if key != Key::Escape && !done {
+        let area = self.area.clone();
+        keys.connect_key_pressed(move |keys, key, _, state| {
+            let control = state.contains(ModifierType::CONTROL_MASK);
+            let done = control && matches!(key, Key::Return | Key::KP_Enter);
+            let save = control && key.to_lower() == Key::s;
+            if key != Key::Escape && !done && !save {
                 return Propagation::Proceed;
             }
             flag.set(key == Key::Escape);
             if let Some(popover) = target.upgrade() {
                 popover.popdown();
+            }
+            // The window does not get keys pressed in here by itself.
+            if save && let Some(window) = area.root() {
+                keys.forward(&window);
             }
             Propagation::Stop
         });
@@ -721,7 +969,6 @@ impl Canvas {
         }
         {
             let mut inner = self.inner.borrow_mut();
-            let keep_selection = inner.tool == Tool::Select;
             let Some((_, doc)) = &mut inner.image else {
                 return;
             };
@@ -738,9 +985,6 @@ impl Canvas {
                 }
                 doc.commit();
             }
-            if !keep_selection {
-                doc.selected = None;
-            }
         }
         self.area.grab_focus();
         self.refresh();
@@ -753,29 +997,57 @@ fn add(doc: &mut Document, shape: Shape, style: Style) {
     doc.state.items.push(Item { shape, style });
 }
 
-/// Pick a handle of the selected item, or else the item below the pointer.
-fn select(doc: &mut Document, view: View, at: Point) -> Option<Drag> {
-    if let Some(item) = doc.selected.and_then(|i| doc.state.items.get(i)) {
-        let near = |h: &Point| view.to_widget(*h).distance(at) <= GRAB;
-        if let Some(handle) = item.handles().iter().position(near) {
-            let original = item.clone();
-            doc.begin();
-            return Some(Drag::Resize { handle, original });
-        }
+/// The tool that draws shapes like this one.
+fn tool_for(shape: &Shape) -> Tool {
+    match shape {
+        Shape::TwoPoint { kind, .. } => Tool::Shape(*kind),
+        Shape::Pen(_) => Tool::Pen,
+        Shape::Text { .. } => Tool::Text,
+        Shape::Number { .. } => Tool::Number,
     }
-    let p = view.to_image(at);
-    doc.selected = doc.hit_test(p, GRAB / view.scale / 2.0);
-    let original = doc.state.items[doc.selected?].clone();
+}
+
+/// The handle of `item` that the pointer grabs at `at`.
+fn handle_at(item: &Item, view: View, at: Point) -> Option<usize> {
+    let near = |h: &Point| view.to_widget(*h).distance(at) <= GRAB;
+    item.handles().iter().position(near)
+}
+
+/// Resize the selected item, if `at` is on one of its handles.
+fn resize(doc: &mut Document, view: View, at: Point) -> Option<Drag> {
+    let original = doc.state.items.get(doc.selected?)?.clone();
+    let handle = handle_at(&original, view, at)?;
     doc.begin();
-    Some(Drag::Move { start: p, original })
+    Some(Drag::Resize { handle, original })
+}
+
+/// Resize or move the selected item, if `at` is on its visible part.
+fn adjust(doc: &mut Document, view: View, at: Point) -> Option<Drag> {
+    resize(doc, view, at).or_else(|| {
+        let original = doc.state.items.get(doc.selected?)?.clone();
+        let start = view.to_image(at);
+        if !original.hit(start, GRAB / view.scale / 2.0) {
+            return None;
+        }
+        doc.begin();
+        Some(Drag::Move { start, original })
+    })
+}
+
+/// Resize the selected item, or else pick the item below the pointer.
+fn select(doc: &mut Document, view: View, at: Point) -> Option<Drag> {
+    resize(doc, view, at).or_else(|| {
+        let start = view.to_image(at);
+        doc.selected = doc.hit_test(start, GRAB / view.scale / 2.0);
+        let original = doc.state.items[doc.selected?].clone();
+        doc.begin();
+        Some(Drag::Move { start, original })
+    })
 }
 
 fn draw_selection(cr: &Context, view: View, item: &Item) -> Result<(), cairo::Error> {
     let blue = |cr: &Context| cr.set_source_rgb(0.2, 0.52, 0.89);
-    let b = item.bounds();
-    let a = view.to_widget(Point::new(b.x, b.y));
-    let c = view.to_widget(Point::new(b.x + b.w, b.y + b.h));
-    let frame = Rect::from_points(a, c).expand(3.0);
+    let frame = view.rect_to_widget(item.bounds()).expand(3.0);
     cr.set_line_width(1.0);
     cr.set_dash(&[4.0, 3.0], 0.0);
     cr.rectangle(frame.x, frame.y, frame.w, frame.h);
@@ -793,4 +1065,61 @@ fn draw_selection(cr: &Context, view: View, item: &Item) -> Result<(), cairo::Er
         cr.stroke()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shapes::tests::two_point;
+
+    /// A picture shown at half its size, away from the corner of the widget.
+    const VIEW: View = View {
+        scale: 0.5,
+        dx: 10.0,
+        dy: 20.0,
+    };
+
+    fn at(x: f64, y: f64) -> Point {
+        VIEW.to_widget(Point::new(x, y))
+    }
+
+    fn selected(kind: Kind) -> Document {
+        let mut doc = Document::new(800.0, 600.0);
+        doc.state.items = vec![two_point(kind, (100.0, 100.0), (300.0, 200.0))];
+        doc.selected = Some(0);
+        doc
+    }
+
+    #[test]
+    fn a_shape_is_adjusted_where_it_is_visible() {
+        let mut doc = selected(Kind::Rect);
+        let corner = adjust(&mut doc, VIEW, at(300.0, 200.0));
+        assert!(matches!(corner, Some(Drag::Resize { handle: 2, .. })));
+        let border = adjust(&mut doc, VIEW, at(200.0, 100.0));
+        assert!(matches!(border, Some(Drag::Move { .. })));
+        // Its empty inside and everything else are free for the next shape.
+        for free in [at(200.0, 150.0), at(500.0, 400.0)] {
+            assert!(adjust(&mut doc, VIEW, free).is_none());
+        }
+        doc.selected = None;
+        assert!(adjust(&mut doc, VIEW, at(300.0, 200.0)).is_none());
+    }
+
+    #[test]
+    fn selecting_prefers_the_topmost_object_over_moving() {
+        let mut doc = selected(Kind::Pixelate);
+        let line = two_point(Kind::Line, (100.0, 150.0), (300.0, 150.0));
+        doc.state.items.push(line);
+        assert!(select(&mut doc, VIEW, at(200.0, 150.0)).is_some());
+        assert_eq!(doc.selected, Some(1));
+        assert!(select(&mut doc, VIEW, at(500.0, 400.0)).is_none());
+        assert_eq!(doc.selected, None);
+    }
+
+    #[test]
+    fn views_map_rectangles_both_ways() {
+        let r = Rect::new(100.0, 40.0, 60.0, 80.0);
+        assert_eq!(VIEW.rect_to_widget(r), Rect::new(60.0, 40.0, 30.0, 40.0));
+        assert_eq!(VIEW.rect_to_image(VIEW.rect_to_widget(r)), r);
+    }
 }

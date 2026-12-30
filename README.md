@@ -13,7 +13,7 @@ sudo apt install build-essential pkg-config libgtk-4-dev gnome-screenshot
 
 Then press Super and type "Capture" to open the app. Right-click its dash icon to pin it (Pin to Dash) or to capture an area, a window or the full screen.
 
-To uninstall, delete three files:
+To uninstall, first remove the capture shortcut if you set one (☰ → **Capture shortcut…** → **Remove**), then delete three files:
 
 - `~/.local/bin/capture-screen`
 - `~/.local/share/applications/capture-screen.desktop`
@@ -22,16 +22,17 @@ To uninstall, delete three files:
 ## Saving
 
 - Every screenshot is saved right away to `Pictures/Capture Screen`. Change the folder in ☰ → **Choose save folder…**
-- Edits are saved over the same file when you press **Save**, take the next screenshot, open another image or close the app. To keep the original too, use **Save as…**
-- Images that you open yourself are never overwritten automatically. The app asks where to save them.
+- Edits are saved over the same file when you press **Save** in the edit window. To keep the original too, use **Save as…** there.
+- Images that you open yourself are never overwritten. The app asks where to save your edits.
 
-## Keyboard shortcuts for capturing
+## A key for capturing
 
-In Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts, add a command (replace `USER` with your user name):
+☰ → **Capture shortcut…** gives the area capture a key that works in every app, for example Super+Shift+S. The dialog says when the keys are already used for something else, and removes the shortcut again.
+
+For the other ways to capture, add a command in Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts (replace `USER` with your user name):
 
 | Command | What it does |
 |---|---|
-| `/home/USER/.local/bin/capture-screen --select` | Drag to select an area |
 | `/home/USER/.local/bin/capture-screen --window` | Pick a window with GNOME's own selector |
 | `/home/USER/.local/bin/capture-screen --full` | Capture the full screen right away |
 | `/home/USER/.local/bin/capture-screen --full --delay 3` | Capture after 3 seconds |
@@ -50,15 +51,45 @@ As a backdrop for the frame, the app takes a temporary picture of the screen and
 
 For a faster way, turn on ☰ → **Capture area on mouse release**: the area is captured as soon as you let go, without adjusting.
 
+## Editing
+
+The main window only shows images. Press **Edit**, press E or double-click the image to draw on it in a window of its own. **Save** writes the file, closes that window and shows the result in the main window. Closing it with unsaved edits asks what to do with them.
+
+One image is edited at a time. You can still take screenshots meanwhile: both windows get out of the way, and the edit window comes back with everything you have drawn.
+
+After saving, the drawings are part of the image and can no longer be undone.
+
+- What you just drew stays selected: drag a handle to resize it, drag the shape to move it, or change its color, width and fill in the tool bar. Press Esc or start the next shape elsewhere to leave it. Pen and highlighter strokes do not stay selected, so that you can keep drawing.
+- The tool bar only shows what fits the tool or the selected object.
+- To crop, drag a frame over the part to keep. It can be adjusted like the one for capturing an area, until Enter, a double-click inside it or the **Crop** button crops the image. Esc drops the frame. Saving or copying crops to an open frame first.
+
 ## History and copying
 
 - The strip below the image shows the screenshots in the save folder, newest first. Click one to open it, or browse with ← and →.
-- Switching to another image saves your edits over the current one. While the app is open, the 8 most recently viewed images can still be undone. After closing it, the drawings are part of the image.
 - New screenshots are copied automatically, ready to paste. Turn this off in ☰ → **Copy new screenshots automatically**.
-- The copy button on a thumbnail copies that image without opening it.
+- Right-click the image to copy, edit or save it as another file.
+- The copy button on a thumbnail, or a right click on it, copies that image without opening it.
 - The strip only lists files named by the app (`Screenshot_year-month-day_hour-minute-second`), because edits to images opened from it are saved over them.
 
-## Keys in the editor
+## Keys
+
+In both windows:
+
+| Key | What it does |
+|---|---|
+| Ctrl+C | Copy the image |
+| Ctrl+Shift+S | Save as another file |
+| Ctrl+scroll, +, -, 0, 1 | Zoom in, zoom out, fit to window, 100% |
+
+In the main window:
+
+| Key | What it does |
+|---|---|
+| ←, → | Newer, older screenshot |
+| E | Edit the image |
+| Ctrl+O | Open an image |
+
+In the edit window:
 
 | Key | What it does |
 |---|---|
@@ -67,12 +98,11 @@ For a faster way, turn on ☰ → **Capture area on mouse release**: the area is
 | P, H | Freehand pen, highlighter |
 | T, N | Text, numbered step |
 | B, C | Pixelate, crop |
-| ←, → | Newer, older screenshot |
 | Delete | Delete the selected object |
+| Enter | Crop to the frame |
+| Esc | Drop the crop frame, then the selection, then switch to V |
 | Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
-| Ctrl+S, Ctrl+Shift+S | Save over the file, save as another file |
-| Ctrl+C, Ctrl+O | Copy, open an image |
-| Ctrl+scroll, +, -, 0, 1 | Zoom in, zoom out, fit to window, 100% |
+| Ctrl+S | Save over the file and close the window |
 
 ## Notes
 

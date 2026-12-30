@@ -30,13 +30,15 @@ pub enum Failure {
     Broken(String),
 }
 
-impl std::fmt::Display for Failure {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+impl Failure {
+    /// What went wrong, and what else there is to say about it.
+    pub fn explain(&self) -> (&str, &str) {
         match self {
-            Failure::Refused => f.write_str(
-                "No permission to take screenshots. Allow it in Settings → Apps → Capture Screen",
+            Failure::Refused => (
+                "No permission to take screenshots",
+                "Allow it in Settings → Apps → Capture Screen",
             ),
-            Failure::Broken(message) => f.write_str(message),
+            Failure::Broken(message) => ("The screenshot failed", message),
         }
     }
 }
@@ -150,7 +152,9 @@ async fn request(bus: &gio::DBusConnection, mode: Mode, done: impl FnOnce(Outcom
         DBusCallFlags::NONE,
         -1,
     );
-    if let Err(e) = call.await {
+    if let Err(mut e) = call.await {
+        // Drop the technical name in front of the message.
+        gio::DBusError::strip_remote_error(&mut e);
         subscription.borrow_mut().take();
         let done = done.borrow_mut().take();
         if let Some(done) = done {

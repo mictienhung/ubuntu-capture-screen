@@ -1,9 +1,9 @@
-//! The strip of earlier screenshots below the editor, newest first.
+//! The strip of earlier screenshots below the image, newest first.
 
 use gtk4::gdk_pixbuf::Pixbuf;
 use gtk4::glib::{self, Propagation};
 use gtk4::prelude::*;
-use gtk4::{gdk, gio, pango};
+use gtk4::{gdk, gio, graphene, pango};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -71,13 +71,7 @@ impl History {
             copy: OnceCell::new(),
         });
 
-        let style = gtk4::CssProvider::new();
-        style.load_from_string(STYLE);
-        gtk4::style_context_add_provider_for_display(
-            &this.root.display(),
-            &style,
-            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
+        super::add_css(STYLE);
 
         let weak = Rc::downgrade(&this);
         factory.connect_setup(move |_, item| {
@@ -137,6 +131,8 @@ impl History {
         if removed == 0 && added == 0 {
             return;
         }
+        // A file that was saved again is a new entry, which drops its selection.
+        let selected = self.selected();
         let names: Vec<&str> = new[start..start + added]
             .iter()
             .map(|e| e.name.as_str())
@@ -146,6 +142,7 @@ impl History {
         self.updating.set(false);
         self.root.set_visible(!new.is_empty());
         *self.entries.borrow_mut() = new;
+        self.select(selected.as_deref());
     }
 
     /// Mark `path` as the open one, without opening it.
@@ -207,11 +204,8 @@ impl History {
         let (this, target) = (Rc::downgrade(self), item.downgrade());
         copy.connect_clicked(move |_| {
             let name = target.upgrade().and_then(|i| i.item()).and_then(name_of);
-            if let (Some(this), Some(name)) = (this.upgrade(), name)
-                && let Some(copy) = this.copy.get()
-            {
-                let path = this.folder.borrow().join(name);
-                copy(path);
+            if let (Some(this), Some(name)) = (this.upgrade(), name) {
+                this.copy_file(&name);
             }
         });
         let layers = gtk4::Overlay::builder().child(&picture).build();
@@ -224,6 +218,42 @@ impl History {
         cell.append(&layers);
         cell.append(&caption);
         item.set_child(Some(&cell));
+
+        let menu = gtk4::GestureClick::builder()
+            .button(gdk::BUTTON_SECONDARY)
+            .build();
+        let (this, target) = (Rc::downgrade(self), item.downgrade());
+        menu.connect_pressed(move |gesture, _, x, y| {
+            let name = target.upgrade().and_then(|i| i.item()).and_then(name_of);
+            if let (Some(this), Some(name), Some(cell)) = (this.upgrade(), name, gesture.widget()) {
+                this.show_file_menu(name, &cell, x, y);
+            }
+        });
+        cell.add_controller(menu);
+    }
+
+    fn copy_file(&self, name: &str) {
+        if let Some(copy) = self.copy.get() {
+            let path = self.folder.borrow().join(name);
+            copy(path);
+        }
+    }
+
+    fn show_file_menu(self: &Rc<Self>, name: String, cell: &gtk4::Widget, x: f64, y: f64) {
+        // The list may drop the cell at any time, so the menu belongs to the
+        // whole strip.
+        let point = graphene::Point::new(x as f32, y as f32);
+        let Some(point) = cell.compute_point(&self.root, &point) else {
+            return;
+        };
+        let this = self.clone();
+        let copy = Box::new(move || this.copy_file(&name));
+        super::show_menu(
+            &self.root,
+            point.x() as f64,
+            point.y() as f64,
+            vec![("Copy", copy)],
+        );
     }
 
     fn bind(self: &Rc<Self>, item: &gtk4::ListItem) {
